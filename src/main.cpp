@@ -141,6 +141,16 @@ String rs485Norm(const String &v) {
 #define DHT_TYPE DHT21   // AM2301 = DHT21
 DHT dht(DHT_PIN, DHT_TYPE);
 
+/* ====================== SHT30 TEMP/HUM (I2C) ======================== */
+// Alternativa al AM2301: SHT30 en el mismo bus I2C (SDA=21/SCL=22, 0x44 o
+// 0x45 según ADDR), alimentado desde v_sensor. thSensorType ("AM2301"/"SHT30",
+// persistido en /thSensor.txt) elige cuál se lee; se accede con Wire directo
+// (medición single-shot + CRC), sin librería extra.
+#define SHT30_ADDR_A 0x44
+#define SHT30_ADDR_B 0x45
+String thSensorType = "AM2301";
+uint8_t sht30Addr = 0;   // 0 = no detectado todavía
+
 /* ====================== SD CARD SETTINGS (VSPI) ======================== */
 #include <SPI.h>
 #include <SD.h>
@@ -296,6 +306,41 @@ RTC_DATA_ATTR bool cycle_active = false;
 // runRainCounter()).
 RTC_DATA_ATTR uint64_t lastRainPulseRtcTicks = 0;
 
+// Vaciadas detectadas con el equipo DESPIERTO (el EXT1 solo cuenta dormido):
+// ciclo de operación, envío por evento, consulta de estado. Las cuenta
+// rainAwakeTask (ver rainAwakeStart()) y quedan en memoria RTC_NOINIT, que
+// sobrevive a resets por brownout/WDT: si el equipo se reinicia en pleno
+// envío, setup() las recupera (rainAwakeCommit()). Antes de dormir se suman
+// al contador de SPIFFS y, en modo EVENTO, cada una se encola como mensaje
+// propio con la hora en que ocurrió.
+#define RAIN_AWAKE_MAGIC   0x5241574BUL  // "RAWK"
+#define RAIN_AWAKE_MAX_EV  64            // horas guardadas (el conteo sigue más allá)
+struct RainAwakeBuf {
+  uint32_t magic;
+  uint32_t count;                        // vaciadas aún no volcadas a SPIFFS
+  uint32_t anchorEpoch;                  // hora real conocida...
+  uint32_t anchorRtc;                    // ...en este segundo del reloj RTC
+  uint32_t tipRtc[RAIN_AWAKE_MAX_EV];    // segundo RTC de cada vaciada
+};
+RTC_NOINIT_ATTR RainAwakeBuf rainBuf;
+
+// Evento de lluvia en curso de envío (modo EVENTO). No se escribe en la cola
+// antes de enviar: si el envío sale bien nunca toca /pending.jsonl. Si un
+// brownout/WDT corta el envío, setup() lo encuentra aquí y recién entonces
+// lo encola (no se pierde).
+#define RAIN_EV_STASH_MAGIC 0x52455653UL  // "REVS"
+struct RainEvStash { uint32_t magic; char json[320]; };
+RTC_NOINIT_ATTR RainEvStash rainEvStash;
+
+// Marca "estoy atendiendo un wake de lluvia/botón" en memoria RTC que
+// sobrevive a resets por brownout/WDT (RTC_NOINIT, a diferencia de
+// RTC_DATA_ATTR). Si el equipo se reinicia en medio de ese wake (p.ej. el
+// arranque del OLED/v_sensor hunde la batería), setup() la encuentra puesta
+// y vuelve a dormir en vez de correr un ciclo completo: la vaciada ya quedó
+// guardada en SPIFFS antes de encender nada.
+#define EXTRA_WAKE_MAGIC 0x52414E57UL  // "RANW"
+RTC_NOINIT_ATTR uint32_t extraWakeMagic;
+
 // Marca de tiempo RTC (no persistida, se recaptura en cada boot/wake) del
 // inicio de este ciclo despierto. Se usa en deepSleepSystem() para restar
 // el tiempo de procesamiento (modem, sensores, MQTT) del próximo sleep y
@@ -416,6 +461,36 @@ PubSubClient wificlient(espClient);
 #define RAIN_ADC_IDLE_MV   1500   // por encima: sin campo (reposo). Entre 500-1500mV: zona muerta, se ignora
 #define RAIN_PULSE_MIN_INTERVAL_MS 300  // el balancín no puede vaciarse dos veces más rápido que esto
 
+// Tipo de pluviómetro (rainSensorType, persistido en /rainSensor.txt):
+//   BALANCIN: balancín con sensor Hall (actual): ~2.3 V reposo / ~21 mV con
+//             campo, se decide por ADC con zona muerta (RAIN_ADC_*).
+//   HOBO    : contacto del HOBO: 3.3 V en reposo, cada vaciada es un pulso
+//             3.3 V -> 0 V -> 3.3 V. Niveles limpios: digitalRead/interrupción
+//             FALLING son fiables. El contacto mecánico rebota, por eso un
+//             intervalo mínimo mayor y esperar el reposo estable antes de dormir.
+#define HOBO_PULSE_MIN_INTERVAL_MS 500
+#define HOBO_MM_PER_TIP            0.2f   // HOBO RG3-M: 0.2 mm por vaciada
+#define HOBO_IDLE_STABLE_MS        30     // reposo HIGH continuo antes de rearmar EXT1
+#define HOBO_IDLE_WAIT_MAX_MS      1000
+String rainSensorType = "BALANCIN";
+String rainNorm(const String &v) { return v == "HOBO" ? "HOBO" : "BALANCIN"; }
+bool rainIsHobo() { return rainSensorType == "HOBO"; }
+uint32_t rainMinIntervalMs() { return rainIsHobo() ? HOBO_PULSE_MIN_INTERVAL_MS : RAIN_PULSE_MIN_INTERVAL_MS; }
+float rainMmPerTip() { return rainIsHobo() ? HOBO_MM_PER_TIP : RAIN_MM_PER_TIP; }
+
+// Envío de la precipitación (rainSendMode, persistido en /rainSend.txt):
+//   ACUM  : un único mensaje por ciclo con el acumulado de vaciadas (RA) — actual.
+//   EVENTO: además, cada vaciada se envía en seguida como mensaje propio
+//           (RA acumulado + "EV":1, con la hora de la vaciada). Solo queda en
+//           /pending.jsonl si el envío falla (conectividad); las vaciadas que
+//           ocurren durante un envío salen en esa misma conexión.
+#define RAIN_EVENT_MAX_ROUNDS 3   // envíos extra seguidos por vaciadas ocurridas al cerrar
+String rainSendMode = "ACUM";
+extern bool modemPoweredOn;
+String rainSendNorm(const String &v) { return v == "EVENTO" ? "EVENTO" : "ACUM"; }
+bool rainEventoMode();
+
+
 String connectionType = "";
 
 // Contador de pulsos de lluvia en vivo (modo config); definido más abajo,
@@ -511,10 +586,18 @@ input[type=submit]:hover{transform:translateY(-1px);box-shadow:0 4px 12px rgba(1
 <div class="sc">
 <h3>&#x1F6E0; Sensores</h3>
 <form action="/get">
-<label><input type="checkbox" name="A_TH" value="1" %A_TH_CHECKED%>Temperatura y Humedad (DHT22)</label>
+<label><input type="checkbox" name="A_TH" value="1" %A_TH_CHECKED%>Temperatura y Humedad</label>
 <label><input type="checkbox" name="A_PR" value="1" %A_PR_CHECKED%>Precipitación</label>
 <label><input type="checkbox" name="A_WS" value="1" %A_WS_CHECKED%>Velocidad y Dirección del Viento</label>
 <input type="submit" value="Guardar Sensores">
+</form>
+<form action="/get">
+<label>Sensor de Temperatura y Humedad</label>
+<select name="thSensor">
+<option value="AM2301" %AM2301_SELECTED%>AM2301 / DHT21 (GPIO4)</option>
+<option value="SHT30" %SHT30_SELECTED%>SHT30 (I2C 0x44/0x45)</option>
+</select>
+<input type="submit" value="Guardar Sensor T/H">
 </form>
 <form action="/get">
 <label>Módulo de Dirección (Viento)</label>
@@ -533,6 +616,22 @@ input[type=submit]:hover{transform:translateY(-1px);box-shadow:0 4px 12px rgba(1
 <option value="LEVEL" %RS485_LEVEL%>Nivel ACLT600, crudo (9600 baud, ~15 s por lectura)</option>
 </select>
 <input type="submit" value="Guardar RS485">
+</form>
+<form action="/get">
+<label>Pluviómetro (precipitación)</label>
+<select name="rainSensor">
+<option value="BALANCIN" %RAIN_BAL_SELECTED%>Balancín Hall (actual)</option>
+<option value="HOBO" %RAIN_HOBO_SELECTED%>HOBO (3.3V reposo, pulso a 0V por vaciada)</option>
+</select>
+<input type="submit" value="Guardar Pluviómetro">
+</form>
+<form action="/get">
+<label>Envío de la precipitación</label>
+<select name="rainSend">
+<option value="ACUM" %RAINSEND_ACUM%>Un mensaje por ciclo con el acumulado de vaciadas</option>
+<option value="EVENTO" %RAINSEND_EVENTO%>Un mensaje por cada vaciada, enviado en seguida</option>
+</select>
+<input type="submit" value="Guardar Envío Lluvia">
 </form>
 <form action="/get">
 <input type="hidden" name="oledForm" value="1">
@@ -713,6 +812,10 @@ void wakeup_reason();
 void init_running();
 void readConfig();
 void initDHT22();
+String thNorm(const String &v);
+bool thIsSHT30();
+bool initSHT30();
+void readTH(float &temperature, float &humidity, bool &success, bool force = false);
 void initMT6701();
 void initDS3231();
 void initSD();
@@ -732,12 +835,23 @@ void updateSensCache();
 void waitForConfig(PubSubClient &mqttClient);
 bool syncTimeFromInternetWiFi();
 bool syncTimeFromInternetLTE();
-void appendPendingRecord(const String &jsonLine);
+void appendPendingRecord(const String &jsonLine, const char *reason = "");
 bool flushPendingData(PubSubClient &mqttClient, const String &topicPub);
 int countPendingRecords();
 void armWakeSources(uint64_t sleepSeconds);
+
 void sleepRemainingCycle();
+void rainEventSend(int rain);
+String networkSkipReason();
+void rainAwakeStart(bool fromRainWake);
+int rainAwakeStop();
+int rainAwakeCommit();
+void rainAwakeFinish();
+void rainEventsPublishInSession(PubSubClient &c, const String &topicPub);
+void rainAnchorSet(uint64_t epoch);
+uint32_t rainAwakeCount();
 void sensorsRailOn();
+void sensorsRailOff();
 bool oledInit();
 void oledPower(bool on);
 void oledBegin(const String &header);
@@ -873,6 +987,18 @@ String processor(const String& var) {
     return readFile(SPIFFS, "/rs485.txt") == "LEVEL" ? "selected" : "";
   } else if (var == "OLED_OP_CHECKED") {
     return readFile(SPIFFS, "/oledOp.txt") != "0" ? "checked" : "";
+  } else if (var == "RAINSEND_ACUM") {
+    return rainSendNorm(readFile(SPIFFS, "/rainSend.txt")) == "ACUM" ? "selected" : "";
+  } else if (var == "RAINSEND_EVENTO") {
+    return rainSendNorm(readFile(SPIFFS, "/rainSend.txt")) == "EVENTO" ? "selected" : "";
+  } else if (var == "RAIN_BAL_SELECTED") {
+    return rainNorm(readFile(SPIFFS, "/rainSensor.txt")) == "BALANCIN" ? "selected" : "";
+  } else if (var == "RAIN_HOBO_SELECTED") {
+    return rainNorm(readFile(SPIFFS, "/rainSensor.txt")) == "HOBO" ? "selected" : "";
+  } else if (var == "AM2301_SELECTED") {
+    return thNorm(readFile(SPIFFS, "/thSensor.txt")) == "AM2301" ? "selected" : "";
+  } else if (var == "SHT30_SELECTED") {
+    return thNorm(readFile(SPIFFS, "/thSensor.txt")) == "SHT30" ? "selected" : "";
   } else if (var == "MT6701_SELECTED") {
     String dirSensor = readFile(SPIFFS, "/dirSensor.txt");
     return (dirSensor == "AS5600") ? "" : "selected";
@@ -1285,7 +1411,7 @@ bool syncTimeFromInternetLTE() {
 #define PENDING_LOG_PATH "/pending.jsonl"
 #define PENDING_LOG_TMP  "/pending.tmp"
 
-void appendPendingRecord(const String &jsonLine) {
+void appendPendingRecord(const String &jsonLine, const char *reason) {
   File f = SPIFFS.open(PENDING_LOG_PATH, FILE_APPEND);
   if (!f) {
     Serial.println("[PENDING] Error abriendo " PENDING_LOG_PATH " para escritura");
@@ -1293,7 +1419,7 @@ void appendPendingRecord(const String &jsonLine) {
   }
   f.println(jsonLine);
   f.close();
-  Serial.println("[PENDING] Lectura guardada para reenvío posterior");
+  Serial.printf("[PENDING] En cola para reenvío. Motivo: %s\n", reason[0] ? reason : "fallo de envío");
 }
 
 // Reenvía, en orden, los registros pendientes por el mismo cliente MQTT ya
@@ -1407,6 +1533,8 @@ void armWakeSources(uint64_t sleepSeconds) {
 
 void deepSleepSystem() {
   Serial.println("\n[SLEEP] Preparando deep sleep...");
+  rainAwakeFinish();  // vaciadas ocurridas durante el ciclo (antes de cortar v_sensor)
+  extraWakeMagic = 0;
 
   // Apagar el panel antes de cortarle v_sensor
   oledPower(false);
@@ -1898,6 +2026,22 @@ void setupServerRoutes() {
       writeFile(SPIFFS, "/dirSensor.txt", val.c_str());
       dirSensorType = val;
       Serial.println("[SAVE] dirSensor: " + val);
+    }
+    else if (request->hasParam("rainSend")) {
+      String val = rainSendNorm(request->getParam("rainSend")->value());
+      writeFile(SPIFFS, "/rainSend.txt", val.c_str());
+      rainSendMode = val;
+      Serial.println("[SAVE] rainSend: " + val);
+    }
+    else if (request->hasParam("rainSensor")) {
+      String val = rainNorm(request->getParam("rainSensor")->value());
+      writeFile(SPIFFS, "/rainSensor.txt", val.c_str());
+      Serial.println("[SAVE] rainSensor: " + val + " (se aplica al reiniciar)");
+    }
+    else if (request->hasParam("thSensor")) {
+      String val = thNorm(request->getParam("thSensor")->value());
+      writeFile(SPIFFS, "/thSensor.txt", val.c_str());
+      Serial.println("[SAVE] thSensor: " + val + " (se aplica al reiniciar)");
     }
     else if (request->hasParam("period")) {
       String period = request->getParam("period")->value();
@@ -2609,10 +2753,14 @@ void drawStatusPage(int page, int pending) {
 // (sleepRemainingCycle()), así no se corre el horario de los reportes.
 //   UP/OK corto: cambiar página   OK largo (2 s): medir y enviar ahora
 void runStatusViewer() {
+  extraWakeMagic = EXTRA_WAKE_MAGIC;
   Serial.println("\n[OLED] ===== CONSULTA DE ESTADO (botón ok) =====");
 
   connectionType = readFile(SPIFFS, "/connType.txt");
   TIME_TO_SLEEP = configuredSleepPeriod();
+  A_PR = readFile(SPIFFS, "/A_PR.txt") == "1";
+  rainSensorType = rainNorm(readFile(SPIFFS, "/rainSensor.txt"));
+  rainAwakeStart(false);
 
   sensorsRailOn();
   delay(50);
@@ -2648,6 +2796,7 @@ void runStatusViewer() {
     if (ok == BTN_SHORT) { page = (page + STATUS_PAGES - 1) % STATUS_PAGES; redraw = true; }
     if (ok == BTN_LONG) {
       Serial.println("[OLED] Ciclo manual solicitado por botón");
+      extraWakeMagic = 0;  // ciclo intencional, no un wake de lluvia/botón
       init_running();  // No retorna, entra en deep sleep
       return;
     }
@@ -2799,6 +2948,7 @@ void rainOledFlash(int rain) {
 }
 
 void runRainCounter() {
+  extraWakeMagic = EXTRA_WAKE_MAGIC;
   Serial.println("\n[RAIN] ===== PULSO DE LLUVIA =====");
   Serial.flush();
   setCpuFrequencyMhz(80);  // este wake solo cuenta (y avisa en el OLED)
@@ -2816,7 +2966,7 @@ void runRainCounter() {
   uint64_t nowTicks = rtc_time_get();
   uint32_t rtcFreq = rtc_clk_slow_freq_get_hz();
   if (rtcFreq == 0) rtcFreq = 150000;
-  uint64_t minIntervalTicks = (uint64_t)rtcFreq * RAIN_PULSE_MIN_INTERVAL_MS / 1000;
+  uint64_t minIntervalTicks = (uint64_t)rtcFreq * rainMinIntervalMs() / 1000;
   bool intervalOk = (lastRainPulseRtcTicks == 0) ||
                      ((nowTicks - lastRainPulseRtcTicks) > minIntervalTicks);
 
@@ -2828,7 +2978,7 @@ void runRainCounter() {
     lastRainPulseRtcTicks = nowTicks;
     Serial.printf("[RAIN] Contador: %d vaciadas\n", rain);
   } else {
-    Serial.println("[RAIN] Descartado (muy seguido, <300 ms), no se cuenta");
+    Serial.printf("[RAIN] Descartado (muy seguido, <%lu ms), no se cuenta\n", (unsigned long)rainMinIntervalMs());
   }
 
   // Esperar a que el campo deje de estar presente (máx. 100 ms) antes de
@@ -2839,13 +2989,319 @@ void runRainCounter() {
   // del umbral digital — y un cap más corto (100 ms en vez de 200 ms) ya
   // que el wake solo tiene que incrementar un contador.
   unsigned long start = millis();
-  while (analogReadMilliVolts(RAINCOUNT) < RAIN_ADC_IDLE_MV && (millis() - start) < 100) {
-    delayMicroseconds(500);
+  if (rainIsHobo()) {
+    // HOBO: el contacto puede seguir cerrado y rebotar al abrirse; exigir
+    // HOBO_IDLE_STABLE_MS de 3.3 V continuo (máx. HOBO_IDLE_WAIT_MAX_MS)
+    // para no rearmar el EXT1 sobre el rebote del mismo pulso.
+    unsigned long highSince = 0;
+    while (millis() - start < HOBO_IDLE_WAIT_MAX_MS) {
+      if (digitalRead(RAINCOUNT) == HIGH) {
+        if (!highSince) highSince = millis();
+        if (millis() - highSince >= HOBO_IDLE_STABLE_MS) break;
+      } else {
+        highSince = 0;
+      }
+      delay(1);
+    }
+  } else {
+    while (analogReadMilliVolts(RAINCOUNT) < RAIN_ADC_IDLE_MV && (millis() - start) < 100) {
+      delayMicroseconds(500);
+    }
   }
+
+  // Desde aquí, cualquier otra vaciada mientras sigue despierto (aviso en
+  // el OLED, envío por evento) la cuenta la tarea.
+  rainAwakeStart(true);
 
   if (rain >= 0) rainOledFlash(rain);
 
+  if (rain >= 0 && rainSendNorm(readFile(SPIFFS, "/rainSend.txt")) == "EVENTO") {
+    rainEventSend(rain);
+  }
+
   sleepRemainingCycle();  // No retorna, entra en deep sleep
+}
+
+// Modo EVENTO: un mensaje por vaciada. Se ejecuta dentro del wake EXT1, ya
+// con la vaciada guardada en SPIFFS. Respeta las mismas reglas de energía
+// que el ciclo (networkSkipReason()) y, si no se envía, encola el mensaje.
+// Limitación: mientras dura el envío (WiFi ~10 s, LTE 30-60+ s) el EXT1 no
+// está armado y una vaciada en ese lapso no se cuenta.
+void rainEventSend(int rain) {
+  rainSendMode = "EVENTO";
+  readConfig();
+  connectionType = readFile(SPIFFS, "/connType.txt");
+  if (connectionType == "") connectionType = "WIFI";
+  {
+    float f = readFile(SPIFFS, "/batCal.txt").toFloat();
+    batCalFactor = (f >= 0.5f && f <= 1.5f) ? f : 1.0f;
+  }
+
+  // Hora real: DS3231 por I2C (v_sensor) o, si no responde, el ancla por software
+  sensorsRailOn();
+  delay(50);
+  Wire.begin(I2C_SDA, I2C_SCL);
+  initDS3231();
+  loadTimeBase();
+
+  String vb = vBat();
+  cycleBatV = vb.toFloat();
+
+  DynamicJsonDocument d(384);
+  d["type"] = "weatherStationData";
+  d["mac"] = macA();
+  d["conn"] = connectionType;
+  d["BO"] = readFile(SPIFFS, "/brownouts.txt").toInt();
+  uint64_t ep = getEpochNow();
+  rainAnchorSet(ep);
+  d["timestamp"] = formatTimestampISO8601(ep);
+  d["RA"] = rain;
+  d["EV"] = 1;   // mensaje por evento de lluvia (no es la lectura periódica)
+  d["vB"] = vb;
+  String json;
+  serializeJson(d, json);
+  Serial.println("[RAIN] Evento: " + json);
+
+  initSD();
+  logToSD(json);
+
+  if (connectionType == "DATALOGER") return;
+
+  if (oledReady) {
+    dashBegin("LLUVIA", dashStepsFor(connectionType));
+    dash.v[DV_RA] = String(rain);
+    dashStep("EVENTO", "vaciada " + String(rain));
+  }
+
+  // Solo se omite el envío si no hay forma de enviar: LTE con la batería
+  // por debajo de BAT_MODEM_MIN_V (encender el modem provocaría un brownout).
+  // Sin espera entre eventos ni backoff por fallos previos.
+  bool batValid = cycleBatV >= BAT_VALID_MIN_V;
+  if (connectionType == "LTE" && batValid && cycleBatV < BAT_MODEM_MIN_V) {
+    Serial.printf("[RAIN] Batería baja (%.2f V): evento en cola, sin encender el modem\n", cycleBatV);
+    appendPendingRecord(json, "bateria baja para el modem (evento)");
+    return;
+  }
+
+  // Sin el OLED, cortar v_sensor antes del modem: menos carga sobre la
+  // batería en el pico de arranque del SIM800 (la hora ya se leyó).
+  if (!oledReady) sensorsRailOff();
+
+  // Guardado en RTC (no en la cola) mientras se envía; ver rainEvStash.
+  strlcpy(rainEvStash.json, json.c_str(), sizeof(rainEvStash.json));
+  rainEvStash.magic = RAIN_EV_STASH_MAGIC;
+  bool ok = (connectionType == "LTE") ? sendDataLTE(json) : sendDataWiFi(json);
+  rainEvStash.magic = 0;
+  if (!ok) appendPendingRecord(json, "fallo de conectividad (evento)");
+  netFailStreak = ok ? 0 : netFailStreak + 1;
+  saveSetting(String(netFailStreak), "/netFail.txt");
+  if (modemPoweredOn) modemPowerOff();
+  Serial.flush();
+  setCpuFrequencyMhz(80);
+  Serial.println(ok ? "[RAIN] Evento enviado" : "[RAIN] Fallo de conectividad: el evento queda pendiente");
+  if (oledReady) {
+    dashFinish(ok ? "ENVIADO" : "PENDIENTE", "vaciada " + String(rain));
+    delay(1500);
+  }
+}
+
+/* ---------- Conteo de lluvia con el equipo despierto ---------- */
+static volatile bool rainAwakeRun = false;
+static TaskHandle_t rainAwakeHandle = nullptr;
+static volatile bool rainAwakeStartIdle = false;
+static portMUX_TYPE rainMux = portMUX_INITIALIZER_UNLOCKED;
+
+bool rainEventoMode() {
+  return rainSendNorm(readFile(SPIFFS, "/rainSend.txt")) == "EVENTO";
+}
+
+uint32_t rainAwakeCount() {
+  return rainBuf.magic == RAIN_AWAKE_MAGIC ? rainBuf.count : 0;
+}
+
+void rainAnchorSet(uint64_t epoch) {
+  if (rainBuf.magic != RAIN_AWAKE_MAGIC || epoch == 0) return;
+  rainBuf.anchorRtc = (uint32_t)getRtcTimeSeconds();
+  rainBuf.anchorEpoch = (uint32_t)epoch;
+}
+
+// Tarea de sondeo (núcleo 0, cada 5 ms): mismo criterio que el resto del
+// firmware según el tipo de pluviómetro. Solo cuenta una transición
+// reposo confirmado -> campo/contacto confirmado, con el intervalo mínimo
+// del tipo (300 ms balancín / 500 ms HOBO).
+static void rainAwakeTaskFn(void *) {
+  const bool hobo = rainIsHobo();
+  const uint32_t minMs = rainMinIntervalMs();
+  bool idle = rainAwakeStartIdle;
+  uint32_t lastTipMs = idle ? 0 : millis();  // wake por lluvia: esa vaciada ya contó
+  uint8_t lowN = 0, highN = 0;
+
+  while (rainAwakeRun) {
+    bool field, rest;
+    if (hobo) {
+      // 2 muestras seguidas (10 ms) para filtrar glitches/rebotes cortos
+      if (digitalRead(RAINCOUNT) == LOW) { lowN = lowN < 2 ? lowN + 1 : 2; highN = 0; }
+      else                               { highN = highN < 2 ? highN + 1 : 2; lowN = 0; }
+      field = lowN >= 2;
+      rest  = highN >= 2;
+    } else {
+      uint32_t mv = analogReadMilliVolts(RAINCOUNT);
+      field = mv < RAIN_ADC_FIELD_MV;
+      rest  = mv > RAIN_ADC_IDLE_MV;   // entre ambos: zona muerta
+    }
+
+    if (field) {
+      uint32_t now = millis();
+      if (idle && (lastTipMs == 0 || now - lastTipMs > minMs)) {
+        uint32_t tip = (uint32_t)getRtcTimeSeconds();
+        portENTER_CRITICAL(&rainMux);
+        uint32_t n = rainBuf.count;
+        if (n < RAIN_AWAKE_MAX_EV) rainBuf.tipRtc[n] = tip;
+        rainBuf.count = n + 1;            // después de la hora: nunca una hora sin escribir
+        portEXIT_CRITICAL(&rainMux);
+        lastTipMs = now;
+        lastRainPulseRtcTicks = rtc_time_get();  // el EXT1 no la vuelve a contar al dormir
+        Serial.printf("[RAIN] Vaciada con el equipo despierto (+%lu sin volcar)\n", (unsigned long)(n + 1));
+      }
+      idle = false;
+    } else if (rest) {
+      idle = true;
+    }
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+  rainAwakeHandle = nullptr;
+  vTaskDelete(nullptr);
+}
+
+// fromRainWake: el pin acaba de despertar al equipo (vaciada ya contada por
+// runRainCounter()); hay que ver primero el reposo antes de contar otra.
+void rainAwakeStart(bool fromRainWake) {
+  if (!A_PR || rainAwakeHandle) return;
+  rtc_gpio_deinit((gpio_num_t)RAINCOUNT);  // tras el deep sleep sigue como RTC IO
+  pinMode(RAINCOUNT, INPUT);
+  if (rainBuf.magic != RAIN_AWAKE_MAGIC) {
+    memset(&rainBuf, 0, sizeof(rainBuf));
+    rainBuf.magic = RAIN_AWAKE_MAGIC;
+  }
+  if (fromRainWake) {
+    rainAwakeStartIdle = false;
+  } else if (rainIsHobo()) {
+    rainAwakeStartIdle = digitalRead(RAINCOUNT) == HIGH;
+  } else {
+    rainAwakeStartIdle = analogReadMilliVolts(RAINCOUNT) > RAIN_ADC_IDLE_MV;
+  }
+  rainAwakeRun = true;
+  xTaskCreatePinnedToCore(rainAwakeTaskFn, "rainAwake", 3072, nullptr, 2, &rainAwakeHandle, 0);
+  Serial.println("[RAIN] Conteo con el equipo despierto: activo");
+}
+
+// Vuelca a SPIFFS las vaciadas pendientes de rainBuf (y, en modo EVENTO,
+// encola un mensaje por cada una). También se llama desde setup() para
+// recuperar las de un ciclo interrumpido por brownout/WDT.
+// Devuelve cuántos mensajes de evento encoló (0 en modo ACUM).
+int rainAwakeCommit() {
+  if (rainBuf.magic != RAIN_AWAKE_MAGIC) return 0;
+  if (rainBuf.count > 100000) { rainBuf.magic = 0; return 0; }  // memoria inválida
+  // Snapshot y puesta a cero atómicos: la tarea puede seguir contando
+  RainAwakeBuf b;
+  portENTER_CRITICAL(&rainMux);
+  b = rainBuf;
+  rainBuf.count = 0;
+  portEXIT_CRITICAL(&rainMux);
+  uint32_t n = b.count;
+  if (n == 0) {
+    if (!rainAwakeHandle) rainBuf.magic = 0;
+    return 0;
+  }
+  // Ventana mínima: si un reset cae entre la puesta a cero y esta escritura,
+  // esas vaciadas se pierden (antes se podían contar dos veces).
+  int total = readFile(SPIFFS, "/ssidRainCounter.txt").toInt() + (int)n;
+  writeFile(SPIFFS, "/ssidRainCounter.txt", String(total).c_str());
+  if (!rainAwakeHandle) rainBuf.magic = 0;
+  Serial.printf("[RAIN] %lu vaciada(s) con el equipo despierto -> contador %d\n", (unsigned long)n, total);
+
+  if (!rainEventoMode()) return 0;
+  String conn = readFile(SPIFFS, "/connType.txt");
+  if (conn == "DATALOGER") return 0;
+  int bo = readFile(SPIFFS, "/brownouts.txt").toInt();
+  for (uint32_t i = 0; i < n; i++) {
+    uint32_t tip = b.tipRtc[i < RAIN_AWAKE_MAX_EV ? i : RAIN_AWAKE_MAX_EV - 1];
+    uint64_t ep = 0;
+    if (b.anchorEpoch) ep = (uint64_t)((int64_t)b.anchorEpoch + ((int64_t)tip - (int64_t)b.anchorRtc));
+    StaticJsonDocument<256> d;
+    d["type"] = "weatherStationData";
+    d["mac"] = macA();
+    d["conn"] = conn;
+    d["BO"] = bo;
+    d["timestamp"] = formatTimestampISO8601(ep);
+    d["RA"] = total - (int)n + (int)i + 1;
+    d["EV"] = 1;
+    String json;
+    serializeJson(d, json);
+    appendPendingRecord(json, "vaciada con el equipo despierto (se envia en seguida)");
+  }
+  return (int)n;
+}
+
+// Dentro de una sesión MQTT abierta (sendDataLTE/WiFi, antes de desconectar):
+// en modo EVENTO publica en esa misma conexión las vaciadas que ocurrieron
+// mientras se enviaba. Si fallara la publicación quedan en la cola.
+void rainEventsPublishInSession(PubSubClient &c, const String &topicPub) {
+  if (!rainAwakeHandle || !rainEventoMode()) return;
+  if (rainAwakeCommit() > 0) {
+    Serial.println("[RAIN] Enviando vaciadas ocurridas durante el envío");
+    flushPendingData(c, topicPub);
+  }
+}
+
+// Envío inmediato de los eventos encolados (vaciadas tras cerrar la sesión).
+static bool rainEventsSendNow() {
+  String conn = readFile(SPIFFS, "/connType.txt");
+  if (conn == "" ) conn = "WIFI";
+  if (conn == "DATALOGER") return false;
+  if (conn == "LTE" && cycleBatV >= BAT_VALID_MIN_V && cycleBatV < BAT_MODEM_MIN_V) return false;
+  connectionType = conn;
+  RUNapn = readFile(SPIFFS, "/apn.txt");
+  if (RUNapn == "") RUNapn = "claro.pe";
+  bool ok = (conn == "LTE") ? sendDataLTE("") : sendDataWiFi("");
+  netFailStreak = ok ? 0 : netFailStreak + 1;
+  saveSetting(String(netFailStreak), "/netFail.txt");
+  if (modemPoweredOn) modemPowerOff();
+  Serial.flush();
+  setCpuFrequencyMhz(80);
+  return ok;
+}
+
+// Detiene la tarea y vuelca. Si el pin está justo en una vaciada espera
+// (máx. 1 s) a que termine, para no dormir con el EXT1 sobre ella.
+int rainAwakeStop() {
+  if (rainAwakeHandle) {
+    uint32_t start = millis();
+    while (millis() - start < 1000) {
+      bool rest = rainIsHobo() ? digitalRead(RAINCOUNT) == HIGH
+                               : analogReadMilliVolts(RAINCOUNT) > RAIN_ADC_IDLE_MV;
+      if (rest) break;
+      delay(10);
+    }
+    rainAwakeRun = false;
+    for (int i = 0; i < 50 && rainAwakeHandle; i++) delay(5);
+  }
+  return rainAwakeCommit();
+}
+
+// Antes de dormir: detiene el conteo y vuelca. En modo EVENTO, si quedaron
+// vaciadas sin enviar (ocurridas después de cerrar la conexión), las envía
+// ya mismo, contando de nuevo durante ese envío; hasta RAIN_EVENT_MAX_ROUNDS.
+// Solo si no se logra enviar quedan en /pending.jsonl.
+void rainAwakeFinish() {
+  int ev = rainAwakeStop();
+  for (int round = 0; ev > 0 && round < RAIN_EVENT_MAX_ROUNDS; round++) {
+    Serial.printf("[RAIN] %d vaciada(s) sin enviar: envío inmediato (ronda %d)\n", ev, round + 1);
+    rainAwakeStart(false);
+    bool ok = rainEventsSendNow();
+    ev = rainAwakeStop();
+    if (!ok) break;   // sin conectividad: quedan pendientes
+  }
 }
 
 // Vuelve a dormir solo lo que falta del período en curso, para que un
@@ -2853,6 +3309,8 @@ void runRainCounter() {
 // corra el horario del próximo ciclo por TIMER. Si el período ya venció,
 // ejecuta el ciclo de operación pendiente en vez de reprogramarlo.
 void sleepRemainingCycle() {
+  rainAwakeFinish();  // vaciadas ocurridas mientras estaba despierto
+
   // Calcular tiempo restante
   TIME_TO_SLEEP = configuredSleepPeriod();
 
@@ -2871,25 +3329,27 @@ void sleepRemainingCycle() {
     cycle_active = true;
   }
 
-  uint64_t elapsed = now_rtc - cycle_start_rtc;
+  uint64_t elapsed = (now_rtc >= cycle_start_rtc) ? now_rtc - cycle_start_rtc : 0;
   int remaining;
+  bool armRain = A_PR;
+
+  Serial.printf("[SLEEP] Ciclo: inicio=%llu ahora=%llu transcurrido=%llu s, período=%llu s\n",
+                cycle_start_rtc, now_rtc, elapsed, TIME_TO_SLEEP);
 
   if (elapsed >= TIME_TO_SLEEP) {
-    // El ciclo ya venció mientras dormíamos: si solo reprogramamos otro
-    // período completo aquí, un GPIO39 ruidoso (sin pull-up, ver notas
-    // arriba) que siga generando wakeups EXT1 más seguido que
-    // TIME_TO_SLEEP puede postergar la lectura/envío real de sensores
-    // indefinidamente — el dispositivo "nunca sale" del ciclo dormir/
-    // despertar por lluvia y no llega a reportar. En vez de eso, se
-    // ejecuta el ciclo de operación pendiente ahora mismo.
-    Serial.println("[SLEEP] Período vencido durante un wake intermedio: ejecutando ciclo de operación pendiente");
-    cycle_active = false;
-    init_running();  // No retorna, entra en deep sleep
-    return;
+    // El período ya venció: el ciclo de operación NO se ejecuta dentro de
+    // este wake de lluvia/botón (debe solo sumar la vaciada). Se duerme 1 s
+    // y el ciclo corre como un wake por TIMER normal. Si lleva vencido más
+    // de 60 s (wakes por lluvia que se encadenan y lo postergan), esa siesta
+    // se hace sin EXT1 para garantizar que el ciclo llegue a correr.
+    remaining = 1;
+    if (elapsed >= TIME_TO_SLEEP + 60) armRain = false;
+    Serial.printf("[SLEEP] Período vencido: el ciclo corre por TIMER en 1 s%s\n",
+                  armRain ? "" : " (lluvia desarmada por 1 s)");
+  } else {
+    remaining = TIME_TO_SLEEP - elapsed;
+    if (remaining < 10) remaining = 10;
   }
-
-  remaining = TIME_TO_SLEEP - elapsed;
-  if (remaining < 10) remaining = 10;
 
   Serial.printf("[SLEEP] Restante: %d seg (%d min)\n", remaining, remaining / 60);
 
@@ -2915,7 +3375,12 @@ void sleepRemainingCycle() {
   gpio_deep_sleep_hold_en();
 
   // Wake ups
+  bool aprSaved = A_PR;
+  A_PR = armRain;
   armWakeSources((uint64_t)remaining);
+  A_PR = aprSaved;
+
+  extraWakeMagic = 0;
 
   Serial.println("[SLEEP] Volviendo a deep sleep...\n");
   Serial.flush();
@@ -2958,6 +3423,82 @@ void readDHT22(float &temperature, float &humidity, bool &success, bool force) {
   success     = true;
 }
 
+/* ====================== READ SHT30 ======================== */
+String thNorm(const String &v) { return v == "SHT30" ? "SHT30" : "AM2301"; }
+bool thIsSHT30() { return thSensorType == "SHT30"; }
+
+// CRC-8 del SHT3x: polinomio 0x31, inicio 0xFF
+static uint8_t sht30Crc(const uint8_t *d, int n) {
+  uint8_t crc = 0xFF;
+  for (int i = 0; i < n; i++) {
+    crc ^= d[i];
+    for (int b = 0; b < 8; b++) crc = (crc & 0x80) ? (crc << 1) ^ 0x31 : (crc << 1);
+  }
+  return crc;
+}
+
+// Busca el SHT30 en 0x44/0x45 (Wire ya iniciado). Devuelve true si responde.
+bool initSHT30() {
+  const uint8_t addrs[] = {SHT30_ADDR_A, SHT30_ADDR_B};
+  for (uint8_t a : addrs) {
+    Wire.beginTransmission(a);
+    Wire.write(0x30); Wire.write(0xA2);   // soft reset
+    if (Wire.endTransmission() == 0) {
+      sht30Addr = a;
+      delay(2);                           // reset < 1.5 ms
+      Serial.printf("[SHT30] Detectado en 0x%02X\n", a);
+      return true;
+    }
+  }
+  sht30Addr = 0;
+  Serial.println("[SHT30] No responde en 0x44/0x45");
+  return false;
+}
+
+void readSHT30(float &temperature, float &humidity, bool &success) {
+  success = false;
+  temperature = -999;
+  humidity = -999;
+  if (!sht30Addr && !initSHT30()) return;
+
+  // Single shot, repetibilidad alta, sin clock stretching (máx. 15.5 ms)
+  Wire.beginTransmission(sht30Addr);
+  Wire.write(0x24); Wire.write(0x00);
+  if (Wire.endTransmission() != 0) {
+    Serial.println("[SHT30] Error enviando comando");
+    sht30Addr = 0;  // re-detectar en el próximo intento
+    return;
+  }
+  delay(20);
+
+  uint8_t d[6];
+  if (Wire.requestFrom((int)sht30Addr, 6) != 6) {
+    Serial.println("[SHT30] Error de lectura");
+    return;
+  }
+  for (int i = 0; i < 6; i++) d[i] = Wire.read();
+  if (sht30Crc(d, 2) != d[2] || sht30Crc(d + 3, 2) != d[5]) {
+    Serial.println("[SHT30] CRC inválido");
+    return;
+  }
+
+  float t = -45.0f + 175.0f * (float)((d[0] << 8) | d[1]) / 65535.0f;
+  float h = 100.0f * (float)((d[3] << 8) | d[4]) / 65535.0f;
+  if (t < -40.0f || t > 125.0f || h < 0.0f || h > 100.0f) {
+    Serial.printf("[SHT30] Lectura fuera de rango, descartada (T=%.2f H=%.2f)\n", t, h);
+    return;
+  }
+  temperature = t;
+  humidity    = h;
+  success     = true;
+}
+
+// Lectura T/H del sensor elegido (thSensorType). force solo aplica al AM2301.
+void readTH(float &temperature, float &humidity, bool &success, bool force) {
+  if (thIsSHT30()) readSHT30(temperature, humidity, success);
+  else             readDHT22(temperature, humidity, success, force);
+}
+
 /* ====================== WIND FUNCTIONS ======================== */
 // Contador de pulsos por interrupción, usado en modo config para calcular
 // la velocidad de forma continua (no bloqueante) en vez del muestreo de
@@ -2992,11 +3533,13 @@ void IRAM_ATTR windPulseISR() {
 // resistencia externa (p.ej. 10k a 3.3V) en la placa.
 volatile unsigned long rainPulseCountISR = 0;
 volatile unsigned long lastRainPulseMillisISR = 0;
+volatile uint32_t rainMinIntervalISR = RAIN_PULSE_MIN_INTERVAL_MS;
 bool rainISRAttached = false;
 
+// Modo config con pluviómetro HOBO (niveles 0/3.3 V limpios).
 void IRAM_ATTR rainPulseISR() {
   unsigned long now = millis();
-  if (now - lastRainPulseMillisISR <= 300) return;
+  if (now - lastRainPulseMillisISR <= rainMinIntervalISR) return;
 
   // Confirmar el nivel LOW en una ventana corta antes de contar: un
   // glitch de ruido dura microsegundos, mucho menos que el cierre
@@ -4016,6 +4559,9 @@ void callback(char *topic, byte *payload, unsigned int length) {
   if (docIn.containsKey("A_WS"))      A_WS          = docIn["A_WS"].as<bool>();
   if (docIn.containsKey("A_PR"))      A_PR          = docIn["A_PR"].as<bool>();
   if (docIn.containsKey("dirSensor")) dirSensorType = docIn["dirSensor"].as<String>() == "AS5600" ? "AS5600" : "MT6701";
+  if (docIn.containsKey("thSensor"))  thSensorType  = thNorm(docIn["thSensor"].as<String>());
+  if (docIn.containsKey("rainSensor")) rainSensorType = rainNorm(docIn["rainSensor"].as<String>());
+  if (docIn.containsKey("rainSend"))  rainSendMode  = rainSendNorm(docIn["rainSend"].as<String>());
   if (docIn.containsKey("oled"))      oledOpEnabled = docIn["oled"].as<bool>();
   if (docIn.containsKey("rs485")) {
     String v = docIn["rs485"].as<String>();
@@ -4028,11 +4574,14 @@ void callback(char *topic, byte *payload, unsigned int length) {
   saveSetting(A_WS ? "1" : "0",          "/A_WS.txt");
   saveSetting(A_PR ? "1" : "0",          "/A_PR.txt");
   saveSetting(dirSensorType,             "/dirSensor.txt");
+  saveSetting(thSensorType,              "/thSensor.txt");
+  saveSetting(rainSensorType,            "/rainSensor.txt");
+  saveSetting(rainSendMode,              "/rainSend.txt");
   saveSetting(oledOpEnabled ? "1" : "0", "/oledOp.txt");
   saveSetting(rs485Type,                 "/rs485.txt");
 
-  Serial.printf("[CONFIG] OK status=%d sleep=%llu seg (%llu min) TH=%d WS=%d PR=%d dirSensor=%s rs485=%s\n",
-                status, TIME_TO_SLEEP, TIME_TO_SLEEP / 60, A_TH, A_WS, A_PR, dirSensorType.c_str(), rs485Type.c_str());
+  Serial.printf("[CONFIG] OK status=%d sleep=%llu seg (%llu min) TH=%d(%s) WS=%d PR=%d(%s,%s) dirSensor=%s rs485=%s\n",
+                status, TIME_TO_SLEEP, TIME_TO_SLEEP / 60, A_TH, thSensorType.c_str(), A_WS, A_PR, rainSensorType.c_str(), rainSendMode.c_str(), dirSensorType.c_str(), rs485Type.c_str());
 
   configReceivedFlag = true;
 }
@@ -4154,12 +4703,16 @@ String readSensors() {
   docOut["mac"] = macA();
   docOut["conn"] = connectionType;
   docOut["BO"] = readFile(SPIFFS, "/brownouts.txt").toInt();  // brownouts acumulados (diagnóstico de alimentación)
-  docOut["timestamp"] = formatTimestampISO8601(getEpochNow());
+  {
+    uint64_t ep = getEpochNow();
+    docOut["timestamp"] = formatTimestampISO8601(ep);
+    rainAnchorSet(ep);  // hora real de las vaciadas contadas despierto
+  }
 
   // ===== VIENTO: se mide primero, mientras el AM2301 se calienta =====
   float wv = 0, wd = 0;
   bool wvOk = false, wdStable = false;
-  if (A_TH) dht.begin();
+  if (A_TH && !thIsSHT30()) dht.begin();
   if (A_WS) {
     Serial.println("[SENSOR] Leyendo viento...");
     oledLog("viento " + String(WIND_SAMPLES) + "x3s");
@@ -4167,16 +4720,22 @@ String readSensors() {
     readWindAveraged(wv, wvOk, wd, wdStable);  // ya calibrada (windCal)
   }
 
-  // ===== TEMPERATURA Y HUMEDAD (DHT22) =====
+  // ===== TEMPERATURA Y HUMEDAD (AM2301 o SHT30, según thSensorType) =====
   if (A_TH) {
-    Serial.println("[SENSOR] Leyendo DHT22...");
-    // Mismos tiempos que initDHT22() (2.5 s de arranque frío + 2 s, lectura
-    // de descarte, 2 s), pero contados desde el encendido del riel: con el
-    // viento activado la espera ya transcurrió.
-    waitSince(railMs, DHT_WARMUP_MS);
-    dht.readTemperature();  // la primera tras power-on trae valores de arranque
-    dht.readHumidity();
-    delay(2000);
+    const bool sht = thIsSHT30();
+    const char *thName = sht ? "SHT30" : "AM2301";
+    Serial.printf("[SENSOR] Leyendo %s...\n", thName);
+    if (sht) {
+      initSHT30();  // arranque < 1 ms: el riel ya lleva >= 100 ms encendido
+    } else {
+      // Mismos tiempos que initDHT22() (2.5 s de arranque frío + 2 s, lectura
+      // de descarte, 2 s), pero contados desde el encendido del riel: con el
+      // viento activado la espera ya transcurrió.
+      waitSince(railMs, DHT_WARMUP_MS);
+      dht.readTemperature();  // la primera tras power-on trae valores de arranque
+      dht.readHumidity();
+      delay(2000);
+    }
 
     // TH_SAMPLES lecturas válidas promediadas (máx. el doble de intentos),
     // cada TH_INTERVAL_MS con lectura forzada.
@@ -4186,12 +4745,12 @@ String readSensors() {
       if (attempt > 0) delay(TH_INTERVAL_MS);
       float t, h;
       bool okOne;
-      readDHT22(t, h, okOne, true);
+      readTH(t, h, okOne, true);
       if (okOne) {
         temp += t;
         hum += h;
         nValid++;
-        Serial.printf("[DHT22] Muestra %d: T=%.2f H=%.2f\n", nValid, t, h);
+        Serial.printf("[%s] Muestra %d: T=%.2f H=%.2f\n", thName, nValid, t, h);
         if (oledReady) oledLog("T/H " + String(nValid) + "/" + String(TH_SAMPLES));
       }
     }
@@ -4199,12 +4758,14 @@ String readSensors() {
     if (ok) {
       temp /= nValid;
       hum /= nValid;
-      if (nValid < TH_SAMPLES) Serial.printf("[DHT22] Solo %d de %d lecturas válidas\n", nValid, TH_SAMPLES);
+      if (nValid < TH_SAMPLES) Serial.printf("[%s] Solo %d de %d lecturas válidas\n", thName, nValid, TH_SAMPLES);
     }
 
     if (ok) {
-      float tempCal = 0.5480f * temp + 9.0357f;
-      float humCal  = 0.4499f * hum + 54.7577f;
+      // La recta de calibración es la del AM2301 (comparación contra
+      // referencia); el SHT30 sale calibrado de fábrica y se reporta tal cual.
+      float tempCal = sht ? temp : 0.5480f * temp + 9.0357f;
+      float humCal  = sht ? hum  : 0.4499f * hum + 54.7577f;
       docOut["T"] = String(tempCal, 2);
       docOut["H"] = String(humCal, 2);
       Serial.printf("[SENSOR] Temp: %.2f°C, Hum: %.2f%%\n", tempCal, humCal);
@@ -4213,7 +4774,7 @@ String readSensors() {
     } else {
       docOut["T"] = "error";
       docOut["H"] = "error";
-      Serial.println("[SENSOR] Error leyendo DHT22");
+      Serial.printf("[SENSOR] Error leyendo %s\n", thName);
       dash.v[DV_T] = "ERR";
       dashSet(DV_H, "ERR");
     }
@@ -4238,7 +4799,8 @@ String readSensors() {
     // dato persistente en SPIFFS, incrementado en runRainCounter() cada
     // vez que el deep sleep se interrumpe por un pulso de lluvia (EXT1).
     String rainStr = readFile(SPIFFS, "/ssidRainCounter.txt");
-    int rain = rainStr != "" ? rainStr.toInt() : 0;
+    // + vaciadas de este ciclo despierto aún no volcadas a SPIFFS
+    int rain = (rainStr != "" ? rainStr.toInt() : 0) + (int)rainAwakeCount();
 
     docOut["RA"] = rain;
     Serial.printf("[SENSOR] Lluvia: %d vaciadas\n", rain);
@@ -4511,10 +5073,10 @@ bool sendDataLTE(String jsonData) {
   // conexión, en orden cronológico, antes del dato de este ciclo.
   int pendingLTE = countPendingRecords();
   dashStep("ENVIANDO", pendingLTE > 0 ? "+" + String(pendingLTE) + " previos" : "");
-  flushPendingData(simclient, topicPub);
+  bool flushOk = flushPendingData(simclient, topicPub);
 
-  // Publicar datos
-  bool published = simclient.publish(topicPub.c_str(), jsonData.c_str());
+  // Publicar datos ("" = envío de eventos de lluvia: solo vaciar la cola)
+  bool published = jsonData.length() ? simclient.publish(topicPub.c_str(), jsonData.c_str()) : flushOk;
 
   if (published) {
     Serial.println("[MQTT] Datos publicados correctamente");
@@ -4533,6 +5095,9 @@ bool sendDataLTE(String jsonData) {
     waitForConfig(simclient);
     if (configReceivedFlag) oledLog("Ajustes recibidos");
   }
+
+  // Modo EVENTO: vaciadas ocurridas durante esta sesión, en la misma conexión
+  rainEventsPublishInSession(simclient, topicPub);
 
   // Desconectar
   // Sin gprsDisconnect(): AT+CIPSHUT + AT+CGATT=0 tardan 1-3 s con el modem
@@ -4633,10 +5198,10 @@ bool sendDataWiFi(String jsonData) {
   // conexión, en orden cronológico, antes del dato de este ciclo.
   int pendingWiFi = countPendingRecords();
   dashStep("ENVIANDO", pendingWiFi > 0 ? "+" + String(pendingWiFi) + " previos" : "");
-  flushPendingData(wificlient, topicPub);
+  bool flushOk = flushPendingData(wificlient, topicPub);
 
-  // Publicar datos
-  bool published = wificlient.publish(topicPub.c_str(), jsonData.c_str());
+  // Publicar datos ("" = envío de eventos de lluvia: solo vaciar la cola)
+  bool published = jsonData.length() ? wificlient.publish(topicPub.c_str(), jsonData.c_str()) : flushOk;
 
   if (published) {
     Serial.println("[MQTT] Datos publicados correctamente");
@@ -4655,6 +5220,9 @@ bool sendDataWiFi(String jsonData) {
     waitForConfig(wificlient);
     if (configReceivedFlag) oledLog("Ajustes recibidos");
   }
+
+  // Modo EVENTO: vaciadas ocurridas durante esta sesión, en la misma conexión
+  rainEventsPublishInSession(wificlient, topicPub);
 
   // Desconectar
   wificlient.disconnect();
@@ -4724,6 +5292,7 @@ void init_running() {
 
     readConfig();
     opCycleCount++;
+    rainAwakeStart(false);  // vaciadas durante el ciclo (EXT1 solo cuenta dormido)
 
     // 80 MHz ahorra ~20-30 mA durante sensores/SD. La sesión con el SIM800
     // sube a 240 MHz como en PROD (a603f7a), que conectaba (tras bajar a
@@ -4798,7 +5367,7 @@ void init_running() {
         Serial.println("[OK] Datos enviados correctamente");
       } else {
         Serial.println("[ERROR] Fallo al enviar datos");
-        appendPendingRecord(sensorData);
+        appendPendingRecord(sensorData, skip != "" ? skip.c_str() : "fallo de envio del ciclo");
       }
     }
 
@@ -4832,6 +5401,9 @@ void readConfig() {
   A_WS = (aws == "1");
   A_PR = (apr == "1");
   dirSensorType = (dirSensor == "AS5600") ? "AS5600" : "MT6701";
+  thSensorType = thNorm(readFile(SPIFFS, "/thSensor.txt"));
+  rainSensorType = rainNorm(readFile(SPIFFS, "/rainSensor.txt"));
+  rainSendMode = rainSendNorm(readFile(SPIFFS, "/rainSend.txt"));
   oledOpEnabled = (readFile(SPIFFS, "/oledOp.txt") != "0");
   String rs485Cfg = readFile(SPIFFS, "/rs485.txt");
   rs485Type = rs485Norm(rs485Cfg);
@@ -4846,6 +5418,9 @@ void readConfig() {
   Serial.printf("A_WS = %s\n", A_WS ? "true" : "false");
   Serial.printf("A_PR = %s\n", A_PR ? "true" : "false");
   Serial.printf("dirSensorType = %s\n", dirSensorType.c_str());
+  Serial.printf("thSensorType = %s\n", thSensorType.c_str());
+  Serial.printf("rainSensorType = %s\n", rainSensorType.c_str());
+  Serial.printf("rainSendMode = %s\n", rainSendMode.c_str());
   Serial.printf("oledOp = %s\n", oledOpEnabled ? "true" : "false");
   Serial.printf("rs485Type = %s\n", rs485Type.c_str());
   Serial.printf("RUNapn = %s\n\n", RUNapn.c_str());
@@ -4912,7 +5487,8 @@ void updateSensCache() {
     }
 
     if (A_TH) {
-      initDHT22();
+      if (thIsSHT30()) initSHT30();
+      else initDHT22();
       lastDHTRead = millis() - 2000;  // permitir una lectura inmediata
     }
 
@@ -4922,6 +5498,14 @@ void updateSensCache() {
       // hardware. Se sondea el voltaje real por ADC en cada vuelta de
       // loop() más abajo (ver RAIN_ADC_FIELD_MV / RAIN_ADC_IDLE_MV).
       pinMode(RAINCOUNT, INPUT);
+      if (rainIsHobo()) {
+        // HOBO: 3.3 V en reposo / 0 V por vaciada, umbral digital sin
+        // ambigüedad: interrupción FALLING (rainPulseISR confirma el LOW,
+        // lo que también descarta los glitches del errata de GPIO36/39).
+        rainMinIntervalISR = HOBO_PULSE_MIN_INTERVAL_MS;
+        attachInterrupt(digitalPinToInterrupt(RAINCOUNT), rainPulseISR, FALLING);
+        rainISRAttached = true;
+      }
     }
 
     lastWindCalc = millis();
@@ -4933,7 +5517,7 @@ void updateSensCache() {
   if (A_TH) {
     if (millis() - lastDHTRead >= 2000) {
       float t, h; bool ok;
-      readDHT22(t, h, ok);
+      readTH(t, h, ok);
       if (ok) {
         sensCache.temp = String(t, 1);
         sensCache.hum  = String(h, 1);
@@ -4981,7 +5565,7 @@ void updateSensCache() {
     static unsigned long lastRainPulseMs = 0;
 
     unsigned long nowR = millis();
-    if (nowR - lastRainSampleMs >= 20) {
+    if (!rainISRAttached && nowR - lastRainSampleMs >= 20) {
       lastRainSampleMs = nowR;
       uint32_t mv = analogReadMilliVolts(RAINCOUNT);
 
@@ -5012,7 +5596,7 @@ void updateSensCache() {
 
     int savedPulses = readFile(SPIFFS, "/ssidRainCounter.txt").toInt();
     unsigned long totalPulses = savedPulses + livePulses;
-    sensCache.rain = String(totalPulses * RAIN_MM_PER_TIP, 2);
+    sensCache.rain = String(totalPulses * rainMmPerTip(), 2);
     sensCache.rainCount = String(totalPulses);
 
     // Algoritmo de detección de tormenta: si el conteo de pulsos no varía
@@ -5077,6 +5661,9 @@ void createDefaultConfigs() {
     {"/A_WS.txt", "0"},
     {"/A_PR.txt", "0"},
     {"/dirSensor.txt", "MT6701"},
+    {"/thSensor.txt", "AM2301"},
+    {"/rainSensor.txt", "BALANCIN"},
+    {"/rainSend.txt", "ACUM"},
     {"/oledOp.txt", "1"},
     {"/rs485.txt", "NONE"},
     {"/netFail.txt", "0"},
@@ -5203,6 +5790,47 @@ void setup() {
     Serial.println("[OK] SPIFFS montado correctamente");
   }
 
+  Serial.printf("[BOOT] reset=%d wake=%d cola=%d BO=%d\n", (int)rst,
+                (int)esp_sleep_get_wakeup_cause(), countPendingRecords(),
+                readFile(SPIFFS, "/brownouts.txt").toInt());
+
+  // ===== EVENTO DE LLUVIA CORTADO A MITAD DE ENVÍO =====
+  if (rst == ESP_RST_POWERON) {
+    rainEvStash.magic = 0;
+  } else if (rainEvStash.magic == RAIN_EV_STASH_MAGIC) {
+    rainEvStash.magic = 0;
+    rainEvStash.json[sizeof(rainEvStash.json) - 1] = '\0';
+    char why[64];
+    snprintf(why, sizeof(why), "envio de evento cortado por reinicio (motivo %d)", (int)rst);
+    appendPendingRecord(String(rainEvStash.json), why);
+  }
+
+  // ===== VACIADAS DE UN CICLO INTERRUMPIDO =====
+  // Contadas con el equipo despierto y no volcadas porque un brownout/WDT
+  // lo reinició (RTC_NOINIT sobrevive; en el encendido es basura).
+  if (rst == ESP_RST_POWERON) {
+    rainBuf.magic = 0;
+  } else if (rainBuf.magic == RAIN_AWAKE_MAGIC) {
+    Serial.println("[RAIN] Recuperando vaciadas de un ciclo interrumpido");
+    rainAwakeCommit();
+  }
+
+  // ===== RESET EN MEDIO DE UN WAKE DE LLUVIA/BOTÓN =====
+  // (brownout/WDT al encender el OLED, etc.): no generar un dato ni un
+  // pendiente, solo volver a dormir. La vaciada ya se guardó en SPIFFS.
+  // Excepto si el usuario reinició a mano (EN/encendido): ciclo normal.
+  if (extraWakeMagic == EXTRA_WAKE_MAGIC && rst != ESP_RST_POWERON &&
+      rst != ESP_RST_EXT && rst != ESP_RST_DEEPSLEEP) {
+    extraWakeMagic = 0;
+    Serial.printf("[RAIN] Reinicio (motivo %d) durante un wake de lluvia/botón: se vuelve a dormir sin generar dato\n", (int)rst);
+    if (brownoutBoot)
+      saveSetting(String(readFile(SPIFFS, "/brownouts.txt").toInt() + 1), "/brownouts.txt");
+    A_PR = readFile(SPIFFS, "/A_PR.txt") == "1";
+    sleepRemainingCycle();  // No retorna
+    return;
+  }
+  if (rst != ESP_RST_DEEPSLEEP) extraWakeMagic = 0;
+
   // ===== CAMINO RÁPIDO: wake por lluvia (EXT1) =====
   // Si despertamos por un pulso del pluviómetro, saltarse el montaje de
   // SD, createDefaultConfigs() y el resto de readConfig(): nada de eso
@@ -5213,7 +5841,8 @@ void setup() {
   // un vaciado breve, descartándolo por error como "ruido".
   if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT1) {
     A_PR = readFile(SPIFFS, "/A_PR.txt") == "1";
-    Serial.println("[WAKEUP] Rain counter (EXT1) - camino rápido");
+    rainSensorType = rainNorm(readFile(SPIFFS, "/rainSensor.txt"));
+    Serial.printf("[WAKEUP] Rain counter (EXT1, %s) - camino rápido\n", rainSensorType.c_str());
     runRainCounter();  // No retorna, entra en deep sleep
     return;
   }
